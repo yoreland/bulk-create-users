@@ -29,6 +29,8 @@ import boto3
 import botocore.auth
 import botocore.awsrequest
 
+from kiro_api import KiroApiError, KiroClient, assignment_endpoint
+
 # ---------------------------------------------------------------------------
 # Kiro tier mapping
 # ---------------------------------------------------------------------------
@@ -93,7 +95,7 @@ def update_assignment(
     Retries with exponential backoff on ThrottlingException (HTTP 429).
     Returns (success, error_message).
     """
-    url = f"https://codewhisperer.{region}.amazonaws.com/"
+    url, target_prefix = assignment_endpoint(region)
     body = json.dumps({
         "principalId": principal_id,
         "principalType": principal_type,
@@ -101,7 +103,7 @@ def update_assignment(
     })
     headers = {
         "Content-Type": "application/x-amz-json-1.0",
-        "X-Amz-Target": "AmazonQDeveloperService.UpdateAssignment",
+        "X-Amz-Target": f"{target_prefix}.UpdateAssignment",
     }
 
     for attempt in range(max_retries + 1):
@@ -235,7 +237,8 @@ Examples:
     input_group.add_argument("--report", type=Path, help="JSON report from idc_manager.py create-users")
 
     parser.add_argument("--tier", "-t", help=f"{tier_help}. Required with --report, optional default with --csv")
-    parser.add_argument("--region", "-r", default="us-east-1", help="AWS region (default: us-east-1)")
+    parser.add_argument("--region", "-r", default="us-east-1", help="Kiro profile region (default: us-east-1)")
+    parser.add_argument("--idc-region", help="IAM Identity Center region (default: same as --region)")
     parser.add_argument("--profile", "-p", help="AWS CLI named profile")
     parser.add_argument("--workers", "-w", type=int, default=5, help="Number of parallel workers (default: 5)")
     parser.add_argument("--verbose", "-v", action="store_true", help="Enable debug logging")
@@ -253,6 +256,19 @@ Examples:
 
     session = boto3.Session(profile_name=args.profile, region_name=args.region)
     credentials = session.get_credentials().get_frozen_credentials()
+    idc_region = args.idc_region or args.region
+
+    # Credit-pool profiles (the default for new profiles) reject individual tiers.
+    try:
+        pm = KiroClient(credentials, args.region, idc_region).payment_model()
+        if pm.get("isIndividualSubscriptionAllowed") is False:
+            logging.error(
+                "The Kiro profile in %s uses credit pooling and does not allow individual "
+                "Pro/Pro+/Power subscriptions. Use: python kiro_pool.py add --csv <file> "
+                "--region %s --idc-region %s", args.region, args.region, idc_region)
+            sys.exit(2)
+    except KiroApiError as exc:
+        logging.warning("Could not check payment model (%s); continuing", exc)
 
     # ---- load users -------------------------------------------------------
     if args.report:
@@ -274,8 +290,8 @@ Examples:
     needs_resolve = [u for u in users if "user_id" not in u]
     if needs_resolve:
         logging.info("Resolving %d username(s) to UserIds...", len(needs_resolve))
-        id_store = get_identity_store_id(session, args.region)
-        all_users = list_all_users(session, id_store, args.region)
+        id_store = get_identity_store_id(session, idc_region)
+        all_users = list_all_users(session, id_store, idc_region)
         resolved = []
         for u in users:
             if "user_id" in u:

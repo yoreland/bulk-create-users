@@ -26,6 +26,8 @@ import boto3
 import botocore.auth
 import botocore.awsrequest
 
+from kiro_api import KiroApiError, KiroClient, assignment_endpoint
+
 
 # ---------------------------------------------------------------------------
 # AWS API
@@ -43,14 +45,14 @@ def delete_assignment(
     Note: Deletion enters "pending removal" state, effective at end of month.
     Returns (success, error_message).
     """
-    url = f"https://codewhisperer.{region}.amazonaws.com/"
+    url, target_prefix = assignment_endpoint(region)
     body = json.dumps({
         "principalId": principal_id,
         "principalType": principal_type,
     })
     headers = {
         "Content-Type": "application/x-amz-json-1.0",
-        "X-Amz-Target": "AmazonQDeveloperService.DeleteAssignment",
+        "X-Amz-Target": f"{target_prefix}.DeleteAssignment",
     }
 
     request = botocore.awsrequest.AWSRequest(
@@ -108,6 +110,7 @@ def list_user_subscriptions(
     credentials,
     instance_arn: str,
     region: str,
+    subscription_region: str | None = None,
 ) -> set[str]:
     """
     Call AWSZornControlPlaneService.ListUserSubscriptions to get subscribed user IDs.
@@ -117,7 +120,7 @@ def list_user_subscriptions(
     body = json.dumps({
         "instanceArn": instance_arn,
         "maxResults": 1000,
-        "subscriptionRegion": region,
+        "subscriptionRegion": subscription_region or region,
     })
     headers = {
         "Content-Type": "application/x-amz-json-1.0",
@@ -187,7 +190,8 @@ Note: Deletion enters "pending removal" state, effective at end of billing month
     input_group.add_argument("--csv", type=Path, help="CSV file with usernames")
     input_group.add_argument("--username", "-u", help="Single username to unsubscribe")
 
-    parser.add_argument("--region", "-r", default="us-east-1", help="AWS region (default: us-east-1)")
+    parser.add_argument("--region", "-r", default="us-east-1", help="Kiro profile region (default: us-east-1)")
+    parser.add_argument("--idc-region", help="IAM Identity Center region (default: same as --region)")
     parser.add_argument("--profile", "-p", help="AWS CLI named profile")
     parser.add_argument("--workers", "-w", type=int, default=5, help="Number of parallel workers (default: 5)")
     parser.add_argument("--dry-run", "-n", action="store_true", help="Preview without making changes")
@@ -203,6 +207,18 @@ Note: Deletion enters "pending removal" state, effective at end of billing month
 
     session = boto3.Session(profile_name=args.profile, region_name=args.region)
     credentials = session.get_credentials().get_frozen_credentials()
+    idc_region = args.idc_region or args.region
+
+    try:
+        pm = KiroClient(credentials, args.region, idc_region).payment_model()
+        if pm.get("isIndividualSubscriptionAllowed") is False:
+            logging.error(
+                "The Kiro profile in %s uses credit pooling. Remove pool members with: "
+                "python kiro_pool.py remove --csv <file> --region %s --idc-region %s",
+                args.region, args.region, idc_region)
+            sys.exit(2)
+    except KiroApiError as exc:
+        logging.warning("Could not check payment model (%s); continuing", exc)
 
     # Get usernames
     if args.username:
@@ -218,8 +234,8 @@ Note: Deletion enters "pending removal" state, effective at end of billing month
         sys.exit(1)
 
     # Resolve usernames to user IDs
-    id_store = get_identity_store_id(session, args.region)
-    all_users = list_all_users(session, id_store, args.region)
+    id_store = get_identity_store_id(session, idc_region)
+    all_users = list_all_users(session, id_store, idc_region)
     
     user_ids = []
     for username in usernames:
@@ -234,8 +250,8 @@ Note: Deletion enters "pending removal" state, effective at end of billing month
         sys.exit(1)
 
     # Get current subscriptions to filter users who actually have subscriptions
-    instance_arn = get_instance_arn(session, args.region)
-    subscribed_user_ids = list_user_subscriptions(credentials, instance_arn, args.region)
+    instance_arn = get_instance_arn(session, idc_region)
+    subscribed_user_ids = list_user_subscriptions(credentials, instance_arn, idc_region, args.region)
 
     # Filter users who have subscriptions
     to_delete = [(u, uid) for u, uid in user_ids if uid in subscribed_user_ids]
