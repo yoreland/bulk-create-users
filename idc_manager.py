@@ -322,6 +322,9 @@ SUBSCRIPTION_TYPE_TO_TIER = {
     "KIRO_ENTERPRISE_PRO":      "Kiro Pro",
     "KIRO_ENTERPRISE_PRO_PLUS": "Kiro Pro+",
     "KIRO_ENTERPRISE_POWER":    "Kiro Power",
+    # Credit pooling seats (profiles with "Credit sharing" enabled)
+    "KIRO_POOLING_SEAT_PREPAID": "Kiro Credit Sharing",
+    "KIRO_POOLING_SEAT":         "Kiro Credit Sharing",
 }
 
 
@@ -335,21 +338,36 @@ def get_instance_arn(session: boto3.Session, region: str | None = None) -> str:
     return instances[0]["InstanceArn"]
 
 
-def get_kiro_app_arn(session: boto3.Session, instance_arn: str, region: str | None = None) -> str | None:
-    """Find the Kiro application ARN (KiroProfile-*) from SSO applications."""
+def get_kiro_app_arn(
+    session: boto3.Session,
+    instance_arn: str,
+    region: str | None = None,
+    profile_region: str | None = None,
+) -> str | None:
+    """Find the Kiro application ARN (KiroProfile-<region>) from SSO applications.
+
+    One Identity Center instance can back profiles in several regions
+    (e.g. KiroProfile-us-east-1 and KiroProfile-eu-central-1), so prefer the
+    application whose name matches the profile region.
+    """
     sso_admin = session.client("sso-admin", region_name=region)
-    resp = sso_admin.list_applications(InstanceArn=instance_arn)
-    for app in resp.get("Applications", []):
-        name = app.get("Name", "")
-        if name.startswith("KiroProfile"):
-            return app["ApplicationArn"]
-    return None
+    candidates = []
+    for page in sso_admin.get_paginator("list_applications").paginate(InstanceArn=instance_arn):
+        for app in page.get("Applications", []):
+            if app.get("Name", "").startswith("KiroProfile"):
+                candidates.append(app)
+    if profile_region:
+        for app in candidates:
+            if app["Name"] == f"KiroProfile-{profile_region}":
+                return app["ApplicationArn"]
+    return candidates[0]["ApplicationArn"] if candidates else None
 
 
 def list_kiro_subscriptions(
     credentials,
     instance_arn: str,
     region: str,
+    subscription_region: str | None = None,
 ) -> list[dict]:
     """
     Call AWSZornControlPlaneService.ListUserSubscriptions to get all Kiro user subscriptions.
@@ -360,7 +378,7 @@ def list_kiro_subscriptions(
     body = json.dumps({
         "instanceArn": instance_arn,
         "maxResults": 1000,
-        "subscriptionRegion": region,
+        "subscriptionRegion": subscription_region or region,
     })
     headers = {
         "Content-Type": "application/x-amz-json-1.0",
@@ -404,6 +422,7 @@ def list_kiro_group_subscriptions(
     credentials,
     app_arn: str,
     region: str,
+    subscription_region: str | None = None,
 ) -> list[dict]:
     """
     Call AWSZornControlPlaneService.ListApplicationClaims to get group subscriptions.
@@ -413,7 +432,7 @@ def list_kiro_group_subscriptions(
     url = f"https://service.user-subscriptions.{region}.amazonaws.com/"
     body = json.dumps({
         "applicationArn": app_arn,
-        "subscriptionRegion": region,
+        "subscriptionRegion": subscription_region or region,
         "maxResults": 100,
     })
     headers = {
@@ -881,35 +900,36 @@ def cmd_export_subscriptions(args: argparse.Namespace) -> None:
     """Export Kiro subscriptions (users and groups) with enriched details."""
     session = boto3.Session(profile_name=args.profile, region_name=args.region)
     credentials = session.get_credentials().get_frozen_credentials()
+    idc_region = args.idc_region or args.region  # Identity Center / user-subscriptions region
 
     # Get instance ARN and Identity Store ID
-    instance_arn = get_instance_arn(session, args.region)
-    id_store, _ = get_identity_store_id(session, args.region)
+    instance_arn = get_instance_arn(session, idc_region)
+    id_store, _ = get_identity_store_id(session, idc_region)
     logging.info("Instance ARN: %s", instance_arn)
     logging.info("Identity Store: %s", id_store)
 
     # Fetch user subscriptions
     logging.info("Fetching Kiro user subscriptions...")
-    subscriptions = list_kiro_subscriptions(credentials, instance_arn, args.region)
+    subscriptions = list_kiro_subscriptions(credentials, instance_arn, idc_region, args.region)
     logging.info("  Found %d user subscription(s)", len(subscriptions))
 
     # Fetch group subscriptions
     group_subscriptions = []
-    app_arn = get_kiro_app_arn(session, instance_arn, args.region)
+    app_arn = get_kiro_app_arn(session, instance_arn, idc_region, args.region)
     if app_arn:
         logging.info("Fetching Kiro group subscriptions...")
-        group_subscriptions = list_kiro_group_subscriptions(credentials, app_arn, args.region)
+        group_subscriptions = list_kiro_group_subscriptions(credentials, app_arn, idc_region, args.region)
         logging.info("  Found %d group subscription(s)", len(group_subscriptions))
     else:
         logging.warning("Kiro application not found -- skipping group subscriptions")
 
     # Fetch user details to map user_id -> username/email
     logging.info("Fetching user details from Identity Center...")
-    all_users = list_all_users_full(session, id_store, args.region)
+    all_users = list_all_users_full(session, id_store, idc_region)
     user_id_to_info = {v["user_id"]: {**v, "username": k} for k, v in all_users.items()}
 
     # Fetch group details for group subscriptions
-    client = session.client("identitystore", region_name=args.region)
+    client = session.client("identitystore", region_name=idc_region)
     group_id_to_name: dict[str, str] = {}
     for gs in group_subscriptions:
         gid = gs["group_id"]
@@ -1337,7 +1357,8 @@ Examples:
 """,
     )
     p_expsub.add_argument("--output", "-o", type=Path, help="Output CSV path (default: kiro-subscriptions.csv)")
-    p_expsub.add_argument("--region", "-r", default="us-east-1", help="AWS region (default: us-east-1)")
+    p_expsub.add_argument("--region", "-r", default="us-east-1", help="Kiro profile region (default: us-east-1)")
+    p_expsub.add_argument("--idc-region", help="IAM Identity Center region (default: same as --region)")
     p_expsub.add_argument("--profile", "-p", help="AWS CLI named profile")
     p_expsub.add_argument("--no-groups", action="store_true", help="Skip fetching group memberships (faster)")
     p_expsub.set_defaults(func=cmd_export_subscriptions)

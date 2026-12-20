@@ -47,7 +47,7 @@ from idc_manager import (
     SUBSCRIPTION_TYPE_TO_TIER,
 )
 from kiro_subscribe import (
-    create_assignment,
+    update_assignment as create_assignment,
     resolve_tier,
 )
 from botocore.exceptions import ClientError

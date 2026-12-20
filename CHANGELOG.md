@@ -1,5 +1,28 @@
 # Changelog
 
+## [Credit pooling] - 2026-12-20
+
+Re-validated against a new Kiro profile in eu-central-1 (Frankfurt) backed by an Identity Center instance in us-east-1. New profiles default to credit pooling.
+
+### Added
+- `kiro_pool.py`: enable the pool, add/remove users and groups, assign/release seats, buy add-on credits by API (`PurchaseCredits`), list purchases, set/remove pool/user/group usage limits, auto top-up rule, and a `status` overview.
+- `kiro_api.py`: shared SigV4 client for `management.{region}.kiro.dev` (`KiroControlPlaneService`, `KiroControlPlaneQDeveloperService`) and user-subscriptions (`AWSZornControlPlaneService`).
+- `docs/credit-pooling-api.md`: captured request/response shapes and what is verified.
+
+### Changed
+- `kiro_subscribe.py`, `kiro_unsubscribe.py`, `idc_manager.py export-subscriptions`: new `--idc-region` flag. `--region` is now the Kiro profile region; Identity Store and user-subscriptions calls use the IdC region with `subscriptionRegion` set to the profile region.
+- Assignment calls outside us-east-1 use `https://management.{region}.kiro.dev/` with target `KiroControlPlaneQDeveloperService` (`codewhisperer.eu-central-1.amazonaws.com` does not resolve). us-east-1 keeps the legacy endpoint.
+- `kiro_subscribe.py` / `kiro_unsubscribe.py` stop with a pointer to `kiro_pool.py` when the profile does not allow individual subscriptions.
+- `get_kiro_app_arn` picks `KiroProfile-<profile region>` when one IdC instance backs several profiles.
+- Pooled seats (`KIRO_POOLING_SEAT_PREPAID`) export as `Kiro Credit Sharing`.
+
+### Fixed
+- `kiro_migrate.py` failed at import (`create_assignment` no longer existed after the switch to `UpdateAssignment`).
+
+### Not verified
+- Real `PurchaseCredits` purchase (only request validation was exercised), seat purchase by API (console uses a checkout widget), auto top-up (AccessDenied in the test account).
+
+
 ## [Enhanced] - 2026-04-14
 
 ### Added

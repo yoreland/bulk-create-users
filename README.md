@@ -32,7 +32,13 @@ You have Kiro set up in one AWS account and want to replicate the entire setup (
 
 **See: [Migration Workflow](#use-case-2-migration-workflow)**
 
-### Use Case 3: Manage Subscription Lifecycle
+### Use Case 3: Credit Pooling (new profiles)
+
+New Kiro profiles use credit pooling ("Credit sharing" in the console): seats feed one shared credit pool, and you can add credits by API.
+
+**See: [Credit Pooling](#credit-pooling)**
+
+### Use Case 4: Manage Subscription Lifecycle
 
 Upgrade, downgrade, or remove Kiro subscriptions for existing users.
 
@@ -66,6 +72,7 @@ pip install -r requirements.txt
 | `kiro_subscribe.py` | Subscribe users to Kiro tiers (Pro, Pro+, Power); also upgrade/downgrade existing subscriptions |
 | `kiro_unsubscribe.py` | **NEW** - Remove Kiro subscriptions from users |
 | `kiro_migrate.py` | **One-command migration** -- automates all 5 steps |
+| `kiro_pool.py` | Credit pooling: enable pool, add/remove members, assign seats, **buy credits by API**, usage limits, status |
 
 ---
 
@@ -293,6 +300,67 @@ python kiro_subscribe.py \
 
 ---
 
+## Credit Pooling
+
+New Kiro profiles, and existing profiles without subscriptions, use credit pooling. Each seat costs $20/month and adds 500 shared monthly credits; extra credits cost $0.04 each and last 12 months. On these profiles `GetPaymentModelEligibility` returns `isIndividualSubscriptionAllowed=false`, so `kiro_subscribe.py` / `kiro_unsubscribe.py` stop with a pointer to `kiro_pool.py`.
+
+API details, request/response shapes, and what was and wasn't verified: [docs/credit-pooling-api.md](docs/credit-pooling-api.md).
+
+### Profile region vs Identity Center region
+
+A profile lives in `us-east-1` or `eu-central-1`; its Identity Center instance can be elsewhere. Pass both:
+
+```bash
+# Frankfurt profile, Identity Center in us-east-1
+python kiro_pool.py status --region eu-central-1 --idc-region us-east-1
+```
+
+Outside `us-east-1` the scripts call `https://management.{region}.kiro.dev/` (target `KiroControlPlaneQDeveloperService`), because `codewhisperer.eu-central-1.amazonaws.com` does not exist.
+
+### Workflow
+
+```bash
+A="--region eu-central-1 --idc-region us-east-1"
+
+# 1. Create the profile in the Kiro console (Sign up for Kiro), then enable the pool (free)
+python kiro_pool.py enable $A
+
+# 2. Add people (free; users without a seat show "Awaiting seat")
+python kiro_pool.py add --csv users.csv $A
+python kiro_pool.py add --group KiroUsers $A
+
+# 3. Buy seats in the console (Pool and Access Management > Credit sharing > Add seat),
+#    then assign them
+python kiro_pool.py assign-seats --csv users.csv $A
+
+# 4. Add credits by API (charges the account; without --yes it only prints the cost)
+python kiro_pool.py buy-credits --quantity 1000 $A
+python kiro_pool.py buy-credits --quantity 1000 $A --yes
+python kiro_pool.py purchases $A
+
+# 5. Usage limits
+python kiro_pool.py set-limit --scope pool --credits 2000 $A
+python kiro_pool.py set-limit --scope user --target jsmith --credits 500 $A
+python kiro_pool.py set-limit --scope user --target jsmith --remove $A
+
+# Overview: credits, seats, members, limits, purchases
+python kiro_pool.py status $A
+```
+
+| Subcommand | API |
+|------------|-----|
+| `enable` | `CreateAssignment {assignmentType: CREATE_POOL, subscriptionType: CREDIT_POOL}` |
+| `add` / `remove` | `CreateAssignment` / `DeleteAssignment` with `subscriptionType: CREDIT_POOL` |
+| `assign-seats` / `delete-seats` | `AssignSeats` / `DeleteSeats` |
+| `buy-credits` / `purchases` | `PurchaseCredits {quantity, clientToken}` / `ListCreditPurchases` |
+| `set-limit` | `SetUsageLimit {scope: POOL\|USER\|GROUP, scopeId, resourceType: CREDIT, usageLimit}` |
+| `auto-topup` | `Get/Set/DeleteAutoTopUpRule` (returned AccessDenied in the test account) |
+| `status` | `ListProfiles`, `GetPaymentModelEligibility`, Zorn `ListEntitlements` / `ListSeatAssignments`, `ListUsageLimits` |
+
+Seat purchase has no Kiro API: the console uses an AWS checkout widget, so buy seats in the console.
+
+`idc_manager.py export-subscriptions` also accepts `--idc-region` and reports pooled users as `Kiro Credit Sharing`.
+
 ## Subscription Management
 
 ### Upgrade Subscriptions
@@ -383,7 +451,7 @@ python kiro_migrate.py --help
 - **Idempotent**: All operations skip existing resources (users, groups, memberships). Subscriptions use `UpdateAssignment` which handles create/upgrade/downgrade automatically.
 - **Parallel**: `reset-password`, `kiro_subscribe.py`, and `kiro_unsubscribe.py` support `--workers` for parallel execution (default: 5).
 - **No browser required**: All operations use direct AWS API calls with SigV4 signing.
-- **Internal APIs**: 
+- **Internal APIs** (pooling APIs are listed in [docs/credit-pooling-api.md](docs/credit-pooling-api.md)): 
   - `reset-password` uses `SWBUPService.UpdatePassword` (service: `userpool`)
   - `kiro_subscribe.py` uses `AmazonQDeveloperService.UpdateAssignment` (service: `q`)
   - `kiro_unsubscribe.py` uses `AmazonQDeveloperService.DeleteAssignment` (service: `q`)
@@ -398,6 +466,10 @@ python kiro_migrate.py --help
 | `ConflictException` on user creation | User already exists -- check the "skipped" count |
 | `AccessDeniedException` on Kiro subscription | Kiro is not enabled in the target account. Go to AWS Console > Kiro and complete the initial setup first |
 | `HTTP 403` | Check AWS credentials and IAM permissions |
+| `uses credit pooling and does not allow individual ... subscriptions` | The profile is a credit-pool profile. Use `kiro_pool.py add` instead of `kiro_subscribe.py` |
+| `Credit sharing is not set up on this Kiro profile yet` | Run `kiro_pool.py enable` first |
+| `Name or service not known` for `codewhisperer.eu-central-1.amazonaws.com` | Old script version. Pull the latest; non-us-east-1 profiles use `management.{region}.kiro.dev` |
+| Users not found for a Frankfurt profile | Pass `--idc-region` with your Identity Center region |
 | User not found when using `--csv` | Username in CSV must match the username in Identity Center |
 | Invalid tier name | Use `pro`, `pro+`, `power` or `Kiro Pro`, `Kiro Pro+`, `Kiro Power` |
 | Same Identity Store error on import | Use `--force` to import into the same store, or specify a different `--identity-store-id` |
